@@ -8,6 +8,7 @@ import json
 import audio
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
+WHATSAPP_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'whatsapp.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
 
 @dataclass
@@ -20,6 +21,7 @@ class Message:
     id: str
     chat_name: Optional[str] = None
     media_type: Optional[str] = None
+    sender_name: Optional[str] = None
 
 @dataclass
 class Chat:
@@ -48,10 +50,43 @@ class MessageContext:
     after: List[Message]
 
 def get_sender_name(sender_jid: str) -> str:
+    """Resolve sender JID to human-readable name.
+
+    Queries whatsmeow_contacts table first, then falls back to chats table.
+    Returns full_name, push_name, or the JID itself as fallback.
+    """
     try:
+        # First try whatsmeow_contacts table in whatsapp.db
+        if os.path.exists(WHATSAPP_DB_PATH):
+            try:
+                conn_whatsapp = sqlite3.connect(WHATSAPP_DB_PATH)
+                cursor_whatsapp = conn_whatsapp.cursor()
+
+                cursor_whatsapp.execute("""
+                    SELECT full_name, push_name, first_name
+                    FROM whatsmeow_contacts
+                    WHERE their_jid = ?
+                    LIMIT 1
+                """, (sender_jid,))
+
+                result = cursor_whatsapp.fetchone()
+                conn_whatsapp.close()
+
+                if result:
+                    # Prefer full_name, then push_name, then first_name
+                    if result[0]:
+                        return result[0]
+                    elif result[1]:
+                        return result[1]
+                    elif result[2]:
+                        return result[2]
+            except sqlite3.Error as e:
+                print(f"Error querying whatsmeow_contacts: {e}")
+
+        # Fallback to chats table in messages.db
         conn = sqlite3.connect(MESSAGES_DB_PATH)
         cursor = conn.cursor()
-        
+
         # First try matching by exact JID
         cursor.execute("""
             SELECT name
@@ -59,9 +94,9 @@ def get_sender_name(sender_jid: str) -> str:
             WHERE jid = ?
             LIMIT 1
         """, (sender_jid,))
-        
+
         result = cursor.fetchone()
-        
+
         # If no result, try looking for the number within JIDs
         if not result:
             # Extract the phone number part if it's a JID
@@ -69,21 +104,21 @@ def get_sender_name(sender_jid: str) -> str:
                 phone_part = sender_jid.split('@')[0]
             else:
                 phone_part = sender_jid
-                
+
             cursor.execute("""
                 SELECT name
                 FROM chats
                 WHERE jid LIKE ?
                 LIMIT 1
             """, (f"%{phone_part}%",))
-            
+
             result = cursor.fetchone()
-        
+
         if result and result[0]:
             return result[0]
         else:
             return sender_jid
-        
+
     except sqlite3.Error as e:
         print(f"Database error while getting sender name: {e}")
         return sender_jid
@@ -94,18 +129,24 @@ def get_sender_name(sender_jid: str) -> str:
 def format_message(message: Message, show_chat_info: bool = True) -> None:
     """Print a single message with consistent formatting."""
     output = ""
-    
+
     if show_chat_info and message.chat_name:
         output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] Chat: {message.chat_name} "
     else:
         output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
-        
+
     content_prefix = ""
     if hasattr(message, 'media_type') and message.media_type:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
-    
+
     try:
-        sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
+        # Use pre-resolved sender_name if available, otherwise resolve it
+        if message.is_from_me:
+            sender_name = "Me"
+        elif hasattr(message, 'sender_name') and message.sender_name:
+            sender_name = message.sender_name
+        else:
+            sender_name = get_sender_name(message.sender)
         output += f"From: {sender_name}: {content_prefix}{message.content}\n"
     except Exception as e:
         print(f"Error formatting message: {e}")
@@ -189,15 +230,23 @@ def list_messages(
         
         result = []
         for msg in messages:
+            sender = msg[1]
+            is_from_me = msg[4]
+            # Resolve sender name
+            sender_name = None
+            if not is_from_me:
+                sender_name = get_sender_name(sender)
+
             message = Message(
                 timestamp=datetime.fromisoformat(msg[0]),
-                sender=msg[1],
+                sender=sender,
                 chat_name=msg[2],
                 content=msg[3],
-                is_from_me=msg[4],
+                is_from_me=is_from_me,
                 chat_jid=msg[5],
                 id=msg[6],
-                media_type=msg[7]
+                media_type=msg[7],
+                sender_name=sender_name
             )
             result.append(message)
             
@@ -244,7 +293,12 @@ def get_message_context(
         
         if not msg_data:
             raise ValueError(f"Message with ID {message_id} not found")
-            
+
+        # Resolve sender name for target message
+        sender_name = None
+        if not msg_data[4]:  # is_from_me
+            sender_name = get_sender_name(msg_data[1])
+
         target_message = Message(
             timestamp=datetime.fromisoformat(msg_data[0]),
             sender=msg_data[1],
@@ -253,7 +307,8 @@ def get_message_context(
             is_from_me=msg_data[4],
             chat_jid=msg_data[5],
             id=msg_data[6],
-            media_type=msg_data[8]
+            media_type=msg_data[8],
+            sender_name=sender_name
         )
         
         # Get messages before
@@ -268,6 +323,11 @@ def get_message_context(
         
         before_messages = []
         for msg in cursor.fetchall():
+            # Resolve sender name
+            sender_name = None
+            if not msg[4]:  # is_from_me
+                sender_name = get_sender_name(msg[1])
+
             before_messages.append(Message(
                 timestamp=datetime.fromisoformat(msg[0]),
                 sender=msg[1],
@@ -276,7 +336,8 @@ def get_message_context(
                 is_from_me=msg[4],
                 chat_jid=msg[5],
                 id=msg[6],
-                media_type=msg[7]
+                media_type=msg[7],
+                sender_name=sender_name
             ))
         
         # Get messages after
@@ -291,6 +352,11 @@ def get_message_context(
         
         after_messages = []
         for msg in cursor.fetchall():
+            # Resolve sender name
+            sender_name = None
+            if not msg[4]:  # is_from_me
+                sender_name = get_sender_name(msg[1])
+
             after_messages.append(Message(
                 timestamp=datetime.fromisoformat(msg[0]),
                 sender=msg[1],
@@ -299,7 +365,8 @@ def get_message_context(
                 is_from_me=msg[4],
                 chat_jid=msg[5],
                 id=msg[6],
-                media_type=msg[7]
+                media_type=msg[7],
+                sender_name=sender_name
             ))
         
         return MessageContext(

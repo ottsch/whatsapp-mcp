@@ -412,7 +412,19 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
-	sender := msg.Info.Sender.User
+
+	// Extract sender correctly for group messages
+	var sender string
+	if !msg.Info.IsFromMe && msg.Message.Key != nil && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
+		// Group message from another user - use Participant
+		sender = *msg.Message.Key.Participant
+	} else if msg.Info.IsFromMe {
+		// Message from us
+		sender = client.Store.ID.User
+	} else {
+		// Direct message or fallback
+		sender = msg.Info.Sender.User
+	}
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
